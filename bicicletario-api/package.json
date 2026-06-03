@@ -1,0 +1,12 @@
+{
+  "name": "bicicletario-api",
+  "version": "1.0.0",
+  "description": "API REST simples para simular o backend de um Bicicletario Inteligente.",
+  "main": "src/server.js",
+  "scripts": {
+    "start": "node src/server.js"
+  },
+  "dependencies": {
+    "express": "^4.18.3"
+  }
+}

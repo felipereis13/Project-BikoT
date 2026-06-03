@@ -1,0 +1,481 @@
+#include <Arduino.h>
+#include <SPI.h>
+#include <MFRC522.h>
+#include <ESP32Servo.h>
+#include <WiFi.h>
+#include <HTTPClient.h>
+#include <ArduinoJson.h>
+
+// Configuracoes de Wi-Fi e API do Bicicletario Inteligente.
+const char* WIFI_SSID     = "CNFIBRA_Felipe";
+const char* WIFI_PASSWORD = "1306dgff";
+const char* API_BASE_URL  = "http://192.168.1.6:3000";
+const int NUMERO_VAGA = 1;
+const unsigned long HTTP_TIMEOUT_MS = 5000;
+
+// RFID-RC522 (MFRC522) via SPI.
+#define SS_PIN   5
+#define RST_PIN  22
+// MOSI=23, MISO=19, SCK=18 no SPI padrao do ESP32.
+
+// Atuadores e indicadores.
+#define SERVO_PIN      4
+#define LED_GREEN_PIN 33
+#define LED_RED_PIN   26
+#define BUZZER_PIN    25
+
+// Posicoes do servo.
+const int SERVO_FECHADO = 45;
+const int SERVO_ABERTO = 0;
+
+// Tempo em que a fechadura permanece aberta sem nova leitura da mesma tag.
+const unsigned long TEMPO_ABERTO_MS = 10000;
+
+// Configure como false se o seu modulo for buzzer ativo.
+// Buzzer passivo precisa de frequencia; por isso usamos PWM do ESP32, sem tone().
+const bool BUZZER_PASSIVO = true;
+const bool BUZZER_ATIVO_EM_NIVEL_BAIXO = false;
+const int BUZZER_CANAL_PWM = 7;
+const int BUZZER_FREQ_HZ = 2000;
+const int BUZZER_RESOLUCAO_BITS = 8;
+const int BUZZER_DUTY = 128;
+
+// Alarme acionado apos duas tentativas negadas consecutivas.
+const int LIMITE_ACESSOS_NEGADOS = 2;
+const unsigned long DURACAO_ALARME_MS = 5000;
+const unsigned long INTERVALO_ALARME_MS = 180;
+
+MFRC522 rfid(SS_PIN, RST_PIN);
+Servo servoFechadura;
+
+bool sistemaAberto = false;
+String uidQueAbriu = "";
+unsigned long instanteAbertura = 0;
+int acessosNegadosSeguidos = 0;
+
+bool alarmeAtivo = false;
+bool estadoBuzzerAlarme = false;
+unsigned long inicioAlarme = 0;
+unsigned long ultimaAlternanciaAlarme = 0;
+
+// Controle nao bloqueante do pisca do LED vermelho em caso de acesso negado.
+bool alertaVermelhoAtivo = false;
+bool estadoPiscaVermelho = false;
+int alternanciasPiscaVermelho = 0;
+unsigned long ultimaAlternanciaPisca = 0;
+const unsigned long INTERVALO_PISCA_MS = 80;
+const int TOTAL_ALTERNANCIAS_PISCA = 6; // 3 piscadas: liga/desliga x 3.
+
+struct RespostaAcesso {
+  bool apiDisponivel;
+  bool autorizado;
+  String mensagem;
+  String usuario;
+};
+
+// Retorna o UID formatado em hexadecimal, separado por espacos.
+String getUID() {
+  String uid = "";
+
+  for (byte i = 0; i < rfid.uid.size; i++) {
+    if (rfid.uid.uidByte[i] < 0x10) {
+      uid += "0";
+    }
+    uid += String(rfid.uid.uidByte[i], HEX);
+
+    if (i < rfid.uid.size - 1) {
+      uid += " ";
+    }
+  }
+
+  uid.toUpperCase();
+  return uid;
+}
+
+// Liga o buzzer. Em modo passivo, gera uma onda quadrada audivel via PWM.
+void ligarBuzzer() {
+  if (BUZZER_PASSIVO) {
+    ledcWriteTone(BUZZER_CANAL_PWM, BUZZER_FREQ_HZ);
+    ledcWrite(BUZZER_CANAL_PWM, BUZZER_DUTY);
+  } else {
+    digitalWrite(BUZZER_PIN, BUZZER_ATIVO_EM_NIVEL_BAIXO ? LOW : HIGH);
+  }
+}
+
+// Desliga o buzzer conforme o modo configurado.
+void desligarBuzzer() {
+  if (BUZZER_PASSIVO) {
+    ledcWriteTone(BUZZER_CANAL_PWM, 0);
+    ledcWrite(BUZZER_CANAL_PWM, 0);
+  } else {
+    digitalWrite(BUZZER_PIN, BUZZER_ATIVO_EM_NIVEL_BAIXO ? HIGH : LOW);
+  }
+}
+
+// Inicia um alarme sonoro por tempo limitado.
+void iniciarAlarme() {
+  alarmeAtivo = true;
+  estadoBuzzerAlarme = true;
+  inicioAlarme = millis();
+  ultimaAlternanciaAlarme = millis();
+  ligarBuzzer();
+
+  Serial.println("Alarme acionado por 5 segundos");
+}
+
+// Para o alarme e garante que o buzzer fique desligado.
+void pararAlarme() {
+  alarmeAtivo = false;
+  estadoBuzzerAlarme = false;
+  desligarBuzzer();
+}
+
+// Atualiza o padrao do alarme sem bloquear o loop principal.
+void atualizarAlarme() {
+  if (!alarmeAtivo) {
+    return;
+  }
+
+  if (millis() - inicioAlarme >= DURACAO_ALARME_MS) {
+    pararAlarme();
+    Serial.println("Alarme finalizado");
+    return;
+  }
+
+  if (millis() - ultimaAlternanciaAlarme < INTERVALO_ALARME_MS) {
+    return;
+  }
+
+  ultimaAlternanciaAlarme = millis();
+  estadoBuzzerAlarme = !estadoBuzzerAlarme;
+
+  if (estadoBuzzerAlarme) {
+    ligarBuzzer();
+  } else {
+    desligarBuzzer();
+  }
+}
+
+// Emite bips padronizados no buzzer.
+void bip(int vezes, int durMs) {
+  if (alarmeAtivo) {
+    return;
+  }
+
+  for (int i = 0; i < vezes; i++) {
+    ligarBuzzer();
+    delay(durMs);
+    desligarBuzzer();
+
+    if (i < vezes - 1) {
+      delay(durMs);
+    }
+  }
+}
+
+// Emite o padrao de erro usado quando o acesso e negado ou a API falha.
+void beepError() {
+  bip(3, 80);
+}
+
+// Bloqueia no setup ate o ESP32 conectar ao Wi-Fi.
+void conectarWifi() {
+  if (WiFi.status() == WL_CONNECTED) {
+    return;
+  }
+
+  Serial.print("Conectando ao Wi-Fi: ");
+  Serial.println(WIFI_SSID);
+
+  WiFi.mode(WIFI_STA);
+  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+
+  while (WiFi.status() != WL_CONNECTED) {
+    delay(500);
+    Serial.print(".");
+  }
+
+  Serial.println();
+  Serial.println("Wi-Fi conectado");
+  Serial.print("IP local: ");
+  Serial.println(WiFi.localIP());
+}
+
+// Monta o corpo JSON padrao enviado para a API.
+String montarPayloadAcesso(const String &uid) {
+  StaticJsonDocument<128> doc;
+  doc["uid"] = uid;
+  doc["vaga"] = NUMERO_VAGA;
+
+  String payload;
+  serializeJson(doc, payload);
+  return payload;
+}
+
+// Envia o POST /api/acesso e interpreta a resposta JSON da API.
+RespostaAcesso consultarAcessoNaApi(const String &uid) {
+  RespostaAcesso resposta = {false, false, "", ""};
+
+  if (WiFi.status() != WL_CONNECTED) {
+    Serial.println("API indisponivel");
+    return resposta;
+  }
+
+  HTTPClient http;
+  String url = String(API_BASE_URL) + "/api/acesso";
+
+  http.setTimeout(HTTP_TIMEOUT_MS);
+  http.begin(url);
+  http.addHeader("Content-Type", "application/json");
+
+  int codigoHttp = http.POST(montarPayloadAcesso(uid));
+
+  if (codigoHttp <= 0) {
+    Serial.print("Erro HTTP em /api/acesso: ");
+    Serial.println(http.errorToString(codigoHttp));
+    http.end();
+    Serial.println("API indisponivel");
+    return resposta;
+  }
+
+  String corpo = http.getString();
+  http.end();
+
+  if (codigoHttp < 200 || codigoHttp >= 300) {
+    Serial.print("HTTP ");
+    Serial.print(codigoHttp);
+    Serial.print(" em /api/acesso: ");
+    Serial.println(corpo);
+    Serial.println("API indisponivel");
+    return resposta;
+  }
+
+  StaticJsonDocument<256> doc;
+  DeserializationError erroJson = deserializeJson(doc, corpo);
+
+  if (erroJson) {
+    Serial.print("JSON invalido em /api/acesso: ");
+    Serial.println(erroJson.c_str());
+    Serial.println("API indisponivel");
+    return resposta;
+  }
+
+  resposta.apiDisponivel = true;
+  resposta.autorizado = doc["autorizado"] | false;
+  resposta.mensagem = doc["mensagem"] | "";
+  resposta.usuario = doc["usuario"] | "";
+
+  return resposta;
+}
+
+// Registra a saida na API sem impedir o fechamento fisico em caso de erro.
+void registrarSaidaNaApi(const String &uid) {
+  if (uid.length() == 0) {
+    return;
+  }
+
+  if (WiFi.status() != WL_CONNECTED) {
+    Serial.println("Falha ao registrar saida: Wi-Fi desconectado");
+    return;
+  }
+
+  HTTPClient http;
+  String url = String(API_BASE_URL) + "/api/saida";
+
+  http.setTimeout(HTTP_TIMEOUT_MS);
+  http.begin(url);
+  http.addHeader("Content-Type", "application/json");
+
+  int codigoHttp = http.POST(montarPayloadAcesso(uid));
+
+  if (codigoHttp <= 0) {
+    Serial.print("Falha ao registrar saida: ");
+    Serial.println(http.errorToString(codigoHttp));
+    http.end();
+    return;
+  }
+
+  String corpo = http.getString();
+  http.end();
+
+  if (codigoHttp < 200 || codigoHttp >= 300) {
+    Serial.print("Falha ao registrar saida. HTTP ");
+    Serial.print(codigoHttp);
+    Serial.print(": ");
+    Serial.println(corpo);
+    return;
+  }
+
+  Serial.println("Saida registrada na API");
+}
+
+// Coloca o sistema no estado fechado.
+void fecharSistema() {
+  String uidSaida = uidQueAbriu;
+
+  sistemaAberto = false;
+  uidQueAbriu = "";
+  servoFechadura.write(SERVO_FECHADO);
+  digitalWrite(LED_GREEN_PIN, LOW);
+  digitalWrite(LED_RED_PIN, HIGH);
+
+  Serial.println("Sistema fechado");
+  registrarSaidaNaApi(uidSaida);
+}
+
+// Coloca o sistema no estado aberto.
+void abrirSistema(const String &uid) {
+  sistemaAberto = true;
+  uidQueAbriu = uid;
+  instanteAbertura = millis();
+
+  bip(1, 100);
+  digitalWrite(LED_RED_PIN, LOW);
+  digitalWrite(LED_GREEN_PIN, HIGH);
+  servoFechadura.write(SERVO_ABERTO);
+
+  Serial.println("Acesso autorizado: sistema aberto");
+}
+
+// Inicia o alerta visual nao bloqueante para uma tag negada.
+void iniciarAlertaVermelho() {
+  alertaVermelhoAtivo = true;
+  estadoPiscaVermelho = true;
+  alternanciasPiscaVermelho = 1;
+  ultimaAlternanciaPisca = millis();
+  digitalWrite(LED_RED_PIN, HIGH);
+}
+
+// Atualiza o pisca do LED vermelho sem travar o loop principal.
+void atualizarAlertaVermelho() {
+  if (!alertaVermelhoAtivo) {
+    return;
+  }
+
+  if (millis() - ultimaAlternanciaPisca < INTERVALO_PISCA_MS) {
+    return;
+  }
+
+  ultimaAlternanciaPisca = millis();
+  estadoPiscaVermelho = !estadoPiscaVermelho;
+  alternanciasPiscaVermelho++;
+
+  digitalWrite(LED_RED_PIN, estadoPiscaVermelho ? HIGH : LOW);
+
+  if (alternanciasPiscaVermelho >= TOTAL_ALTERNANCIAS_PISCA) {
+    alertaVermelhoAtivo = false;
+    estadoPiscaVermelho = false;
+    digitalWrite(LED_RED_PIN, sistemaAberto ? LOW : HIGH);
+  }
+}
+
+// Trata uma tag lida pelo RFID.
+void processarTag(const String &uid) {
+  Serial.print("UID lido: ");
+  Serial.println(uid);
+
+  if (sistemaAberto && uid == uidQueAbriu) {
+    Serial.println("Mesma tag relida: fechando");
+    fecharSistema();
+    return;
+  }
+
+  if (!sistemaAberto) {
+    RespostaAcesso resposta = consultarAcessoNaApi(uid);
+
+    if (!resposta.apiDisponivel) {
+      beepError();
+      return;
+    }
+
+    if (!resposta.autorizado) {
+      Serial.print("Acesso negado");
+      if (resposta.mensagem.length() > 0) {
+        Serial.print(": ");
+        Serial.println(resposta.mensagem);
+      } else {
+        Serial.println();
+      }
+
+      acessosNegadosSeguidos++;
+      iniciarAlertaVermelho();
+
+      if (acessosNegadosSeguidos >= LIMITE_ACESSOS_NEGADOS) {
+        acessosNegadosSeguidos = 0;
+        iniciarAlarme();
+        return;
+      }
+
+      beepError();
+      return;
+    }
+
+    Serial.print(resposta.usuario);
+    if (resposta.usuario.length() > 0 && resposta.mensagem.length() > 0) {
+      Serial.print(" - ");
+    }
+    Serial.println(resposta.mensagem);
+
+    Serial.println("UID autorizado");
+    acessosNegadosSeguidos = 0;
+    pararAlarme();
+    abrirSistema(uid);
+  }
+}
+
+void setup() {
+  Serial.begin(115200);
+
+  pinMode(LED_GREEN_PIN, OUTPUT);
+  pinMode(LED_RED_PIN, OUTPUT);
+  pinMode(BUZZER_PIN, OUTPUT);
+
+  if (BUZZER_PASSIVO) {
+    ledcSetup(BUZZER_CANAL_PWM, BUZZER_FREQ_HZ, BUZZER_RESOLUCAO_BITS);
+    ledcAttachPin(BUZZER_PIN, BUZZER_CANAL_PWM);
+  }
+
+  desligarBuzzer();
+  digitalWrite(LED_GREEN_PIN, LOW);
+  digitalWrite(LED_RED_PIN, HIGH);
+
+  SPI.begin();
+  rfid.PCD_Init();
+
+  servoFechadura.setPeriodHertz(50);
+  servoFechadura.attach(SERVO_PIN, 500, 2400);
+  servoFechadura.write(SERVO_FECHADO);
+
+  conectarWifi();
+
+  Serial.println("Sistema RFID iniciado");
+  Serial.println("Estado inicial: fechado");
+}
+
+void loop() {
+  atualizarAlertaVermelho();
+  atualizarAlarme();
+
+  // Mantem a conexao Wi-Fi ativa para as chamadas REST.
+  if (WiFi.status() != WL_CONNECTED) {
+    conectarWifi();
+  }
+
+  // Fecha automaticamente apos o timeout, mantendo o loop responsivo.
+  if (sistemaAberto && millis() - instanteAbertura >= TEMPO_ABERTO_MS) {
+    Serial.println("Timeout de 10 segundos: fechando");
+    fecharSistema();
+  }
+
+  // Sai cedo se nao houver um novo cartao disponivel.
+  if (!rfid.PICC_IsNewCardPresent() || !rfid.PICC_ReadCardSerial()) {
+    return;
+  }
+
+  String uid = getUID();
+  processarTag(uid);
+
+  // Finaliza a comunicacao com a tag atual para permitir novas leituras.
+  rfid.PICC_HaltA();
+  rfid.PCD_StopCrypto1();
+}
