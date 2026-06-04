@@ -5,11 +5,9 @@
 #include <WiFi.h>
 #include <HTTPClient.h>
 #include <ArduinoJson.h>
+#include "secrets.h"
 
 // Configuracoes de Wi-Fi e API do Bicicletario Inteligente.
-const char* WIFI_SSID     = "pingola";
-const char* WIFI_PASSWORD = "12341234";
-const char* API_BASE_URL  = "http://192.168.137.1:8000";
 const unsigned long HTTP_TIMEOUT_MS = 5000;
 
 // RFID-RC522 (MFRC522) via SPI.
@@ -24,7 +22,7 @@ const unsigned long HTTP_TIMEOUT_MS = 5000;
 #define BUZZER_PIN    25
 
 // Posicoes do servo.
-const int SERVO_FECHADO = 45;
+const int SERVO_FECHADO = 60;
 const int SERVO_ABERTO = 0;
 
 // Tempo em que a fechadura permanece aberta sem nova leitura da mesma tag.
@@ -201,6 +199,8 @@ void conectarWifi() {
     return;
   }
 
+  bool ledsAcesos = false;
+
   Serial.print("Conectando ao Wi-Fi: ");
   Serial.println(WIFI_SSID);
 
@@ -208,9 +208,15 @@ void conectarWifi() {
   WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
 
   while (WiFi.status() != WL_CONNECTED) {
+    ledsAcesos = !ledsAcesos;
+    digitalWrite(LED_GREEN_PIN, ledsAcesos ? HIGH : LOW);
+    digitalWrite(LED_RED_PIN, ledsAcesos ? HIGH : LOW);
     delay(500);
     Serial.print(".");
   }
+
+  digitalWrite(LED_GREEN_PIN, sistemaAberto ? HIGH : LOW);
+  digitalWrite(LED_RED_PIN, sistemaAberto ? LOW : HIGH);
 
   Serial.println();
   Serial.println("Wi-Fi conectado");
