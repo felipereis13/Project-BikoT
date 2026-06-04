@@ -197,6 +197,8 @@ void conectarWifi() {
     return;
   }
 
+  bool ledsAcesos = false;
+
   Serial.print("Conectando ao Wi-Fi: ");
   Serial.println(WIFI_SSID);
 
@@ -204,9 +206,15 @@ void conectarWifi() {
   WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
 
   while (WiFi.status() != WL_CONNECTED) {
+    ledsAcesos = !ledsAcesos;
+    digitalWrite(LED_GREEN_PIN, ledsAcesos ? HIGH : LOW);
+    digitalWrite(LED_RED_PIN, ledsAcesos ? HIGH : LOW);
     delay(500);
     Serial.print(".");
   }
+
+  digitalWrite(LED_GREEN_PIN, sistemaAberto ? HIGH : LOW);
+  digitalWrite(LED_RED_PIN, sistemaAberto ? LOW : HIGH);
 
   Serial.println();
   Serial.println("Wi-Fi conectado");
