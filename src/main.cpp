@@ -42,6 +42,8 @@ const int LIMITE_ACESSOS_NEGADOS = 2;
 const unsigned long DURACAO_ALARME_MS = 5000;
 const unsigned long INTERVALO_ALARME_MS = 180;
 
+const char* API_KEY = "dev-key-bikot-2026";
+
 MFRC522 rfid(SS_PIN, RST_PIN);
 Servo servoFechadura;
 
