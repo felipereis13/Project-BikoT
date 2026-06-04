@@ -7,10 +7,9 @@
 #include <ArduinoJson.h>
 
 // Configuracoes de Wi-Fi e API do Bicicletario Inteligente.
-const char* WIFI_SSID     = "CNFIBRA_Felipe";
-const char* WIFI_PASSWORD = "1306dgff";
-const char* API_BASE_URL  = "http://192.168.1.6:3000";
-const int NUMERO_VAGA = 1;
+const char* WIFI_SSID     = "pingola";
+const char* WIFI_PASSWORD = "12341234";
+const char* API_BASE_URL  = "http://192.168.137.1:8000";
 const unsigned long HTTP_TIMEOUT_MS = 5000;
 
 // RFID-RC522 (MFRC522) via SPI.
@@ -45,6 +44,8 @@ const int LIMITE_ACESSOS_NEGADOS = 2;
 const unsigned long DURACAO_ALARME_MS = 5000;
 const unsigned long INTERVALO_ALARME_MS = 180;
 
+const char* API_KEY = "dev-key-bikot-2026";
+
 MFRC522 rfid(SS_PIN, RST_PIN);
 Servo servoFechadura;
 
@@ -58,6 +59,12 @@ bool estadoBuzzerAlarme = false;
 unsigned long inicioAlarme = 0;
 unsigned long ultimaAlternanciaAlarme = 0;
 
+// Controle nao bloqueante da sinalizacao de atualizacao de dados.
+bool atualizacaoAtiva = false;
+unsigned long inicioAtualizacao = 0;
+String uidAtualizacao = "";
+const unsigned long DURACAO_ATUALIZACAO_MS = 2000;
+
 // Controle nao bloqueante do pisca do LED vermelho em caso de acesso negado.
 bool alertaVermelhoAtivo = false;
 bool estadoPiscaVermelho = false;
@@ -68,9 +75,7 @@ const int TOTAL_ALTERNANCIAS_PISCA = 6; // 3 piscadas: liga/desliga x 3.
 
 struct RespostaAcesso {
   bool apiDisponivel;
-  bool autorizado;
-  String mensagem;
-  String usuario;
+  int codigo;
 };
 
 // Retorna o UID formatado em hexadecimal, separado por espacos.
@@ -93,9 +98,9 @@ String getUID() {
 }
 
 // Liga o buzzer. Em modo passivo, gera uma onda quadrada audivel via PWM.
-void ligarBuzzer() {
+void ligarBuzzer(int frequenciaHz = BUZZER_FREQ_HZ) {
   if (BUZZER_PASSIVO) {
-    ledcWriteTone(BUZZER_CANAL_PWM, BUZZER_FREQ_HZ);
+    ledcWriteTone(BUZZER_CANAL_PWM, frequenciaHz);
     ledcWrite(BUZZER_CANAL_PWM, BUZZER_DUTY);
   } else {
     digitalWrite(BUZZER_PIN, BUZZER_ATIVO_EM_NIVEL_BAIXO ? LOW : HIGH);
@@ -157,25 +162,37 @@ void atualizarAlarme() {
 }
 
 // Emite bips padronizados no buzzer.
-void bip(int vezes, int durMs) {
+void bip(int vezes, int durMs, int frequenciaHz = BUZZER_FREQ_HZ, int pausaMs = -1) {
   if (alarmeAtivo) {
     return;
   }
 
+  int pausaEntreBips = pausaMs >= 0 ? pausaMs : durMs;
+
   for (int i = 0; i < vezes; i++) {
-    ligarBuzzer();
+    ligarBuzzer(frequenciaHz);
     delay(durMs);
     desligarBuzzer();
 
     if (i < vezes - 1) {
-      delay(durMs);
+      delay(pausaEntreBips);
     }
   }
 }
 
+// Emite o padrao de acesso autorizado: 1 bip curto em 1000 Hz.
+void beepAuthorized() {
+  bip(1, 100, 1000, 0);
+}
+
+// Emite o padrao de atualizacao: 2 bips medios em 800 Hz.
+void beepAtualizacao() {
+  bip(2, 150, 800, 100);
+}
+
 // Emite o padrao de erro usado quando o acesso e negado ou a API falha.
 void beepError() {
-  bip(3, 80);
+  bip(3, 100, 500, 100);
 }
 
 // Bloqueia no setup ate o ESP32 conectar ao Wi-Fi.
@@ -205,8 +222,6 @@ void conectarWifi() {
 String montarPayloadAcesso(const String &uid) {
   StaticJsonDocument<128> doc;
   doc["uid"] = uid;
-  doc["vaga"] = NUMERO_VAGA;
-
   String payload;
   serializeJson(doc, payload);
   return payload;
@@ -214,7 +229,7 @@ String montarPayloadAcesso(const String &uid) {
 
 // Envia o POST /api/acesso e interpreta a resposta JSON da API.
 RespostaAcesso consultarAcessoNaApi(const String &uid) {
-  RespostaAcesso resposta = {false, false, "", ""};
+  RespostaAcesso resposta = {false, 3};
 
   if (WiFi.status() != WL_CONNECTED) {
     Serial.println("API indisponivel");
@@ -222,26 +237,27 @@ RespostaAcesso consultarAcessoNaApi(const String &uid) {
   }
 
   HTTPClient http;
-  String url = String(API_BASE_URL) + "/api/acesso";
+  String url = String(API_BASE_URL) + "/api/rfid/scan";
 
   http.setTimeout(HTTP_TIMEOUT_MS);
   http.begin(url);
   http.addHeader("Content-Type", "application/json");
+  http.addHeader("X-API-Key", API_KEY);
 
   int codigoHttp = http.POST(montarPayloadAcesso(uid));
 
-  if (codigoHttp <= 0) {
-    Serial.print("Erro HTTP em /api/acesso: ");
-    Serial.println(http.errorToString(codigoHttp));
-    http.end();
-    Serial.println("API indisponivel");
-    return resposta;
-  }
+  // if (codigoHttp <= 0) {
+  //   Serial.print("Erro HTTP em /api/acesso: ");
+  //   Serial.println(http.errorToString(codigoHttp));
+  //   http.end();
+  //   Serial.println("API indisponivel");
+  //   return resposta;
+  // }
 
   String corpo = http.getString();
   http.end();
 
-  if (codigoHttp < 200 || codigoHttp >= 300) {
+  if (codigoHttp >= 500) {
     Serial.print("HTTP ");
     Serial.print(codigoHttp);
     Serial.print(" em /api/acesso: ");
@@ -261,58 +277,45 @@ RespostaAcesso consultarAcessoNaApi(const String &uid) {
   }
 
   resposta.apiDisponivel = true;
-  resposta.autorizado = doc["autorizado"] | false;
-  resposta.mensagem = doc["mensagem"] | "";
-  resposta.usuario = doc["usuario"] | "";
+  if (!doc["codigo"].is<int>()) {
+    Serial.println("Codigo de resposta ausente ou invalido");
+    resposta.codigo = 3;
+  } else {
+    resposta.codigo = doc["codigo"].as<int>();
+  }
 
   return resposta;
 }
 
-// Registra a saida na API sem impedir o fechamento fisico em caso de erro.
-void registrarSaidaNaApi(const String &uid) {
-  if (uid.length() == 0) {
+// Inicia a sinalizacao visual/sonora de atualizacao sem abrir a fechadura.
+void iniciarAtualizacao(const String &uid) {
+  atualizacaoAtiva = true;
+  uidAtualizacao = uid;
+
+  digitalWrite(LED_GREEN_PIN, HIGH);
+  digitalWrite(LED_RED_PIN, HIGH);
+  beepAtualizacao();
+  inicioAtualizacao = millis();
+}
+
+// Restaura os LEDs apos a sinalizacao de atualizacao.
+void atualizarEstadoAtualizacao() {
+  if (!atualizacaoAtiva) {
     return;
   }
 
-  if (WiFi.status() != WL_CONNECTED) {
-    Serial.println("Falha ao registrar saida: Wi-Fi desconectado");
+  if (millis() - inicioAtualizacao < DURACAO_ATUALIZACAO_MS) {
     return;
   }
 
-  HTTPClient http;
-  String url = String(API_BASE_URL) + "/api/saida";
-
-  http.setTimeout(HTTP_TIMEOUT_MS);
-  http.begin(url);
-  http.addHeader("Content-Type", "application/json");
-
-  int codigoHttp = http.POST(montarPayloadAcesso(uid));
-
-  if (codigoHttp <= 0) {
-    Serial.print("Falha ao registrar saida: ");
-    Serial.println(http.errorToString(codigoHttp));
-    http.end();
-    return;
-  }
-
-  String corpo = http.getString();
-  http.end();
-
-  if (codigoHttp < 200 || codigoHttp >= 300) {
-    Serial.print("Falha ao registrar saida. HTTP ");
-    Serial.print(codigoHttp);
-    Serial.print(": ");
-    Serial.println(corpo);
-    return;
-  }
-
-  Serial.println("Saida registrada na API");
+  atualizacaoAtiva = false;
+  digitalWrite(LED_GREEN_PIN, sistemaAberto ? HIGH : LOW);
+  digitalWrite(LED_RED_PIN, sistemaAberto ? LOW : HIGH);
+  uidAtualizacao = "";
 }
 
 // Coloca o sistema no estado fechado.
 void fecharSistema() {
-  String uidSaida = uidQueAbriu;
-
   sistemaAberto = false;
   uidQueAbriu = "";
   servoFechadura.write(SERVO_FECHADO);
@@ -320,7 +323,6 @@ void fecharSistema() {
   digitalWrite(LED_RED_PIN, HIGH);
 
   Serial.println("Sistema fechado");
-  registrarSaidaNaApi(uidSaida);
 }
 
 // Coloca o sistema no estado aberto.
@@ -329,7 +331,7 @@ void abrirSistema(const String &uid) {
   uidQueAbriu = uid;
   instanteAbertura = millis();
 
-  bip(1, 100);
+  beepAuthorized();
   digitalWrite(LED_RED_PIN, LOW);
   digitalWrite(LED_GREEN_PIN, HIGH);
   servoFechadura.write(SERVO_ABERTO);
@@ -369,6 +371,48 @@ void atualizarAlertaVermelho() {
   }
 }
 
+// Centraliza o comportamento da ESP32 para cada codigo retornado pela API.
+void processarCodigoAPI(int codigo, String uid) {
+  int codigoTratado = codigo;
+
+  if (codigoTratado != 1 && codigoTratado != 2 && codigoTratado != 3) {
+    Serial.print("Codigo de resposta desconhecido: ");
+    Serial.println(codigoTratado);
+    codigoTratado = 3;
+  }
+
+  if (codigoTratado == 1) {
+    // um bip rapido, luz verde acesa e vermelha apagada, e abertura da fechadura
+    Serial.println("ACESSO LIBERADO - codigo 1");
+
+    acessosNegadosSeguidos = 0;
+    pararAlarme();
+    abrirSistema(uid);
+    return;
+  }
+
+  if (codigoTratado == 2) {
+    // dois bips, as duas leds acesas, mas sem abrir a fechadura
+    Serial.println("CADASTRO REALIZADO - codigo 2");
+
+    acessosNegadosSeguidos = 0;
+    iniciarAtualizacao(uid);
+    return;
+  }
+
+  
+  Serial.println("ACESSO NEGADO - codigo 3");
+  iniciarAlertaVermelho();
+  beepError();
+
+  acessosNegadosSeguidos++; 
+
+  if (acessosNegadosSeguidos >= LIMITE_ACESSOS_NEGADOS) {
+    acessosNegadosSeguidos = 0;
+    iniciarAlarme();
+  }
+}
+
 // Trata uma tag lida pelo RFID.
 void processarTag(const String &uid) {
   Serial.print("UID lido: ");
@@ -388,38 +432,7 @@ void processarTag(const String &uid) {
       return;
     }
 
-    if (!resposta.autorizado) {
-      Serial.print("Acesso negado");
-      if (resposta.mensagem.length() > 0) {
-        Serial.print(": ");
-        Serial.println(resposta.mensagem);
-      } else {
-        Serial.println();
-      }
-
-      acessosNegadosSeguidos++;
-      iniciarAlertaVermelho();
-
-      if (acessosNegadosSeguidos >= LIMITE_ACESSOS_NEGADOS) {
-        acessosNegadosSeguidos = 0;
-        iniciarAlarme();
-        return;
-      }
-
-      beepError();
-      return;
-    }
-
-    Serial.print(resposta.usuario);
-    if (resposta.usuario.length() > 0 && resposta.mensagem.length() > 0) {
-      Serial.print(" - ");
-    }
-    Serial.println(resposta.mensagem);
-
-    Serial.println("UID autorizado");
-    acessosNegadosSeguidos = 0;
-    pararAlarme();
-    abrirSistema(uid);
+    processarCodigoAPI(resposta.codigo, uid);
   }
 }
 
@@ -455,6 +468,7 @@ void setup() {
 void loop() {
   atualizarAlertaVermelho();
   atualizarAlarme();
+  atualizarEstadoAtualizacao();
 
   // Mantem a conexao Wi-Fi ativa para as chamadas REST.
   if (WiFi.status() != WL_CONNECTED) {
