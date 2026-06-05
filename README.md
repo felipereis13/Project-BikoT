@@ -1,333 +1,339 @@
-# Bicicletário Inteligente com Controle de Acesso RFID
+# Bicicletario Inteligente com Controle de Acesso RFID
 
-Sistema de controle de acesso para bicicletário utilizando ESP32, leitor RFID MFRC522 e integração com Firebase. Projeto acadêmico com foco em IoT, segurança e governança de dados.
+Sistema de controle de acesso para bicicletario utilizando ESP32, leitor RFID MFRC522, trava por servo motor, LEDs, buzzer e integracao HTTP com uma aplicacao web em Django MVT. O ambiente de deploy sera executado em containers gerenciados pelo Portainer, hospedados na AWS.
 
 ---
-
 ## Simulação no Wokwi
 
 O protótipo inicial foi desenvolvido e testado no simulador **Wokwi**, permitindo validação completa da lógica do sistema antes da montagem física.
 
 **Projeto no Wokwi:** [https://wokwi.com/projects/462387775512093697](https://wokwi.com/projects/462387775512093697)
 
-### Componentes Simulados
+--- 
+## Indice
 
-| Componente     | Pino ESP32                                                                  | Função na Simulação                               |
-| -------------- | --------------------------------------------------------------------------- | ------------------------------------------------- |
-| MFRC522 (RFID) | GPIO 21 (SDA), GPIO 18 (SCK), GPIO 23 (MOSI), GPIO 19 (MISO), GPIO 22 (RST) | Leitura de cartões/tags                           |
-| Sensor PIR     | GPIO 27                                                                     | Simulação de presença da bicicleta                |
-| Servo          | GPIO 13                                                                     | Garra eletromecânica (0° = fechada, 90° = aberta) |
-| LED Verde      | GPIO 2                                                                      | Acesso liberado / Garra aberta                    |
-| LED Vermelho   | GPIO 15                                                                     | Acesso negado / Vaga ocupada                      |
-| Buzzer         | GPIO 14                                                                     | Sinais sonoros de sucesso/erro                    |
-| LCD 16x2 I2C   | GPIO 16 (SDA), GPIO 17 (SCL)                                                | Mensagens ao usuário                              |
-
-### Cartões RFID Simulados
-
-| Cartão      | UID                    | Status             |
-| ----------- | ---------------------- | ------------------ |
-| Blue Card   | `01 02 03 04`          | Autorizado         |
-| Green Card  | `11 22 33 44`          | Autorizado         |
-| Yellow Card | `55 66 77 88`          | Autorizado         |
-| NFC Tag     | `04 11 22 33 44 55 66` | Autorizado         |
-| Key Fob     | `C0 FF EE 99`          | Autorizado         |
-| Red Card    | UID não listado        | **Não cadastrado** |
-
-### Como Testar no Wokwi
-
-1. Acesse o link do projeto no Wokwi
-2. Clique em **Start Simulation**
-3. Aproxime um dos cartões autorizados no módulo MFRC522
-4. A garra abre (servo vai para 90°)
-5. Clique em **Simulate motion** no sensor PIR para simular a bike
-6. A garra fecha (servo volta para 0°)
-7. Para retirar, aproxime o **mesmo cartão** usado na entrada
-8. Teste com o cartão vermelho ou um cartão diferente do de entrada para validar o bloqueio
-
-### Regras Validadas na Simulação
-
-| Cenário                         | Resultado Esperado            | Status       |
-| ------------------------------- | ----------------------------- | ------------ |
-| Cartão autorizado na entrada    | Garra abre, LED verde         | Validação OK |
-| Sensor PIR ativado após entrada | Garra fecha, LED vermelho     | Validação OK |
-| Mesmo cartão na saída           | Garra abre, libera retirada   | Validação OK |
-| Cartão não cadastrado           | Acesso negado, buzzer de erro | Validação OK |
-| Cartão diferente do de entrada  | Saída negada, buzzer de erro  | Validação OK |
-| Debounce entre leituras         | Intervalo mínimo de 1,5s      | Validação OK |
-
----
-
-## Índice
-
-- [Visão Geral](#visão-geral)
-- [Arquitetura da Solução](#arquitetura-da-solução)
-- [Hardware](#hardware)
-- [Esquema de Ligação](#esquema-de-ligação)
-- [Software e Firmware](#software-e-firmware)
+- [Visao Geral](#visao-geral)
+- [Arquitetura da Solucao](#arquitetura-da-solucao)
+- [ESP32 e Componentes](#esp32-e-componentes)
+- [Esquema de Ligacao](#esquema-de-ligacao)
+- [Firmware](#firmware)
+- [Backend e Frontend](#backend-e-frontend)
 - [Banco de Dados](#banco-de-dados)
 - [Requisitos](#requisitos)
-- [Instalação e Configuração](#instalação-e-configuração)
-- [Fluxo de Operação](#fluxo-de-operação)
-- [Segurança](#segurança)
-- [Governança e LGPD](#governança-e-lgpd)
+- [Instalacao e Configuracao](#instalacao-e-configuracao)
+- [Fluxo de Operacao](#fluxo-de-operacao)
+- [Seguranca](#seguranca)
+- [Governanca e LGPD](#governanca-e-lgpd)
 - [Escalabilidade](#escalabilidade)
-- [Licença](#licença)
+- [Tecnologias e Ferramentas](#tecnologias-e-ferramentas)
+- [Licenca](#licenca)
 - [Contato](#contato)
 
 ---
 
-## Visão Geral
+## Visao Geral
 
-O Bicicletário Inteligente é um sistema de controle de acesso automatizado que utiliza identificação por radiofrequência (RFID) para gerenciar o uso de vagas de bicicletário. A solução foi desenvolvida inicialmente como protótipo acadêmico e planejada para operação em ambiente físico real.
+O Bicicletario Inteligente e um sistema de controle de acesso automatizado que utiliza identificacao por RFID para liberar ou bloquear uma trava fisica. A ESP32 le o UID do cartao, envia a leitura para a API Django e executa a resposta recebida.
 
-### Funcionamento Básico
+### Funcionamento Basico
 
-1. O usuário aproxima um **cartão RFID cadastrado** do leitor
-2. O sistema valida o cartão no **Firebase**
-3. Se autorizado, a **garra/trava eletromecânica** é liberada
-4. O **sensor de presença** detecta a bicicleta
-5. A garra fecha automaticamente, segurando a bike
-6. Para retirar, o usuário deve usar o **mesmo cartão** da entrada
+1. O usuario aproxima um cartao RFID do leitor MFRC522.
+2. A ESP32 le o UID e envia uma requisicao HTTP para a API.
+3. O backend Django valida o UID e retorna um codigo de resposta.
+4. A ESP32 libera a trava, registra uma atualizacao ou nega o acesso conforme o codigo.
+5. LEDs e buzzer informam o resultado da operacao.
+6. A trava fecha automaticamente apos o tempo configurado ou quando a mesma tag for lida novamente.
 
-### Principais Características
+### Principais Caracteristicas
 
-- Controle de acesso por RFID com validação em nuvem
-- Vinculação cartão-entrada-saída (anti-furto)
-- Registro de logs em tempo real no Firebase
-- Indicação visual (LEDs) e sonora (buzzer)
-- Display LCD com mensagens informativas
-- Painel web administrativo
-- Princípios de **Security by Design**
-- Conformidade com **LGPD**
+- Controle de acesso por RFID.
+- Validacao do UID em API Django.
+- Firmware em C/C++ com Arduino Framework.
+- Comunicacao via Wi-Fi e HTTP/HTTPS.
+- Indicacao visual com LED verde e LED vermelho.
+- Indicacao sonora com buzzer.
+- Servo motor para abertura e fechamento da trava.
+- Painel web administrativo em Django MVT.
+- Deploy em containers com Portainer.
+- Infraestrutura hospedada na AWS.
+- Principios de Security by Design e conformidade com LGPD.
 
 ---
 
-## Arquitetura da Solução
+## Arquitetura da Solucao
 
-```
+```text
 +-------------------------------+
-|        Usuário / Ciclista      |
-|   Cartão RFID cadastrado       |
+|        Usuario / Ciclista      |
+|        Cartao RFID             |
 +---------------+---------------+
                 |
                 v
 +-------------------------------+
-|        Borda / IoT             |
+|          Borda / IoT           |
 | ESP32                          |
 | Leitor RFID MFRC522            |
-| Sensor de presença             |
-| Servo/trava eletromecânica     |
-| LEDs de status                 |
+| Servo/trava                    |
+| LED verde / LED vermelho       |
 | Buzzer                         |
-| Display LCD                    |
 +---------------+---------------+
                 |
-                | Wi-Fi
+                | Wi-Fi + HTTP/HTTPS
                 |
                 v
 +-------------------------------+
-|      Comunicação em Rede       |
-| HTTP/HTTPS para Firebase       |
-| Envio de eventos e consultas   |
-+---------------+---------------+
-                |
-                v
-+-------------------------------+
-|      Plataforma Firebase       |
-| Firebase Authentication        |
-| Cloud Firestore                |
-| Firebase Realtime Database     |
-| Firebase Cloud Functions       |
-| Firebase Hosting/App Web       |
+|        Backend Django          |
+| Views, Models, Templates       |
+| API de leitura RFID            |
+| Regras de acesso               |
+| Registro de logs               |
 +---------------+---------------+
                 |
                 v
 +-------------------------------+
-|      Aplicação / Dashboard     |
-| Cadastro de cartões            |
-| Consulta de ocupação           |
-| Histórico de acessos           |
-| Alertas e administração        |
+|        Banco de Dados          |
+| Usuarios                       |
+| Cartoes RFID                   |
+| Vagas / dispositivos           |
+| Historico de acessos           |
++---------------+---------------+
+                |
+                v
++-------------------------------+
+|     Infraestrutura AWS         |
+| Containers gerenciados         |
+| pelo Portainer                 |
 +-------------------------------+
 ```
 
 ---
 
-## Hardware
+## ESP32 e Componentes
 
 ### Componentes Utilizados
 
-| Componente         | Modelo                                 | Função                          |
-| ------------------ | -------------------------------------- | ------------------------------- |
-| Microcontrolador   | ESP32 DevKit                           | Processamento principal e Wi-Fi |
-| Leitor RFID        | MFRC522                                | Leitura de cartões/tags RFID    |
-| Cartões RFID       | ISO/IEC 14443-A                        | Identificação dos usuários      |
-| Sensor de Presença | Infravermelho/Ultrassônico             | Detecção da bicicleta na vaga   |
-| Atuador            | Servo motor / Fechadura eletromecânica | Trava/garra física              |
-| LED Verde          | 5mm                                    | Acesso liberado / Garra aberta  |
-| LED Vermelho       | 5mm                                    | Acesso negado / Vaga ocupada    |
-| Buzzer             | Piezoelétrico                          | Sinais sonoros de sucesso/erro  |
-| Display            | LCD 16x2 I2C                           | Mensagens ao usuário            |
-| Fonte              | 5V/12V                                 | Alimentação dos componentes     |
+| Componente       | Modelo / Tipo             | Funcao                                |
+| ---------------- | ------------------------- | ------------------------------------- |
+| Microcontrolador | ESP32 DevKit              | Processamento principal e Wi-Fi       |
+| Leitor RFID      | MFRC522                   | Leitura de cartoes/tags RFID          |
+| Cartoes RFID     | ISO/IEC 14443-A           | Identificacao dos usuarios            |
+| Atuador          | Servo motor               | Abertura e fechamento da trava        |
+| LED Verde        | 5mm                       | Acesso liberado / sistema aberto      |
+| LED Vermelho     | 5mm                       | Acesso negado / sistema fechado       |
+| Buzzer           | Piezoeletrico passivo     | Sinais sonoros de sucesso e erro      |
+| Fonte            | 5V com corrente adequada  | Alimentacao da ESP32 e dos atuadores  |
 
-### Especificações Técnicas
+### Comportamento dos Indicadores
 
-- **Comunicação ESP32 ↔ MFRC522**: SPI (Serial Peripheral Interface)
-- **Pinos SPI**: SDA (SS), SCK, MOSI, MISO, RST
-- **Comunicação ESP32 ↔ Firebase**: HTTP/HTTPS via Wi-Fi
-- **Protocolo de rede**: IPv4, TLS 1.2+
+| Situacao                      | LED Verde | LED Vermelho | Buzzer                         |
+| ----------------------------- | --------- | ------------ | ------------------------------ |
+| Sistema fechado               | Apagado   | Aceso        | Desligado                      |
+| Conectando ao Wi-Fi           | Piscando  | Piscando     | Desligado                      |
+| Acesso autorizado             | Aceso     | Apagado      | 1 bip curto                    |
+| Cadastro/atualizacao realizada| Aceso     | Aceso        | 2 bips medios                  |
+| Acesso negado                 | Apagado   | Piscando     | 3 bips curtos                  |
+| Alarme por tentativas negadas | Conforme estado | Conforme estado | Alternando por tempo limitado |
 
 ---
 
-## Esquema de Ligação
+## Esquema de Ligacao
 
-### Pinagem ESP32 ↔ MFRC522 (SPI)
+### Pinagem ESP32 x MFRC522
 
-| MFRC522  | ESP32   | Descrição           |
+| MFRC522  | ESP32   | Descricao           |
 | -------- | ------- | ------------------- |
-| SDA (SS) | GPIO 5  | Chip Select         |
+| SDA / SS | GPIO 5  | Chip Select SPI     |
 | SCK      | GPIO 18 | Clock SPI           |
 | MOSI     | GPIO 23 | Master Out Slave In |
 | MISO     | GPIO 19 | Master In Slave Out |
-| RST      | GPIO 21 | Reset               |
+| RST      | GPIO 22 | Reset               |
 | GND      | GND     | Terra               |
-| 3.3V     | 3.3V    | Alimentação         |
+| 3.3V     | 3.3V    | Alimentacao         |
 
-### Outras Conexões
+### Outras Conexoes
 
-| Componente      | Pino ESP32                    | Observação         |
-| --------------- | ----------------------------- | ------------------ |
-| LED Verde       | GPIO 12                       | Com resistor 220Ω  |
-| LED Vermelho    | GPIO 14                       | Com resistor 220Ω  |
-| Buzzer          | GPIO 4                        | Com transistor NPN |
-| Servo/Trava     | GPIO 13                       | PWM                |
-| Sensor Presença | GPIO 27                       | Digital            |
-| Display LCD I2C | GPIO 21 (SDA) / GPIO 22 (SCL) | I2C padrão         |
+| Componente   | Pino ESP32 | Observacao                         |
+| ------------ | ---------- | ---------------------------------- |
+| Servo/trava  | GPIO 4     | PWM do servo                       |
+| LED Verde    | GPIO 33    | Usar resistor adequado             |
+| LED Vermelho | GPIO 26    | Usar resistor adequado             |
+| Buzzer       | GPIO 25    | PWM no canal configurado no firmware |
 
-> **Atenção**: O MFRC522 opera em 3.3V. Não conecte diretamente aos pinos de 5V do ESP32.
+> Atencao: o MFRC522 opera em 3.3V. Nao conecte o modulo RFID diretamente em 5V.
 
 ---
 
-## Software e Firmware
+## Firmware
 
-### Tecnologias Utilizadas
+O firmware da ESP32 esta em `src/main.cpp` e usa Arduino Framework.
 
-| Camada             | Tecnologia                             |
-| ------------------ | -------------------------------------- |
-| Firmware           | C/C++ (Arduino Framework)              |
-| Plataforma Cloud   | Firebase (Google)                      |
-| Banco de Dados     | Cloud Firestore + Realtime Database    |
-| Painel Web         | HTML/CSS/JavaScript (Firebase Hosting) |
-| Autenticação       | Firebase Authentication                |
-| Backend Serverless | Firebase Cloud Functions               |
-
-### Dependências (Arduino)
+### Bibliotecas Utilizadas
 
 ```cpp
-#include <MFRC522.h>        // Leitor RFID
-#include <SPI.h>            // Comunicação SPI
-#include <WiFi.h>           // Conectividade Wi-Fi
-#include <HTTPClient.h>     // Requisições HTTP/HTTPS
-#include <ArduinoJson.h>    // Manipulação de JSON
-#include <LiquidCrystal_I2C.h>  // Display LCD
-#include <Servo.h>          // Controle do servo
+#include <Arduino.h>
+#include <SPI.h>
+#include <MFRC522.h>
+#include <ESP32Servo.h>
+#include <WiFi.h>
+#include <HTTPClient.h>
+#include <ArduinoJson.h>
+#include "secrets.h"
 ```
 
-### Estrutura do Repositório
+### Configuracoes Principais
 
+| Item                 | Valor atual |
+| -------------------- | ----------- |
+| Servo fechado        | 60 graus    |
+| Servo aberto         | 0 graus     |
+| Tempo aberto         | 10 segundos |
+| Endpoint da API      | `/api/rfid/scan` |
+| Timeout HTTP         | 5000 ms     |
+| Frequencia do buzzer | 2000 Hz     |
+
+### Respostas Esperadas da API
+
+A API deve retornar um JSON com o campo `codigo`:
+
+```json
+{
+  "codigo": 1
+}
 ```
-bicicletario-inteligente/
-├── firmware/
-│   ├── bicicletario_inteligente.ino    # Sketch principal
-│   ├── config.h                        # Configurações (Wi-Fi, Firebase)
-│   ├── rfid_manager.h/.cpp             # Gerenciamento RFID
-│   ├── firebase_client.h/.cpp          # Cliente HTTP Firebase
-│   ├── lock_control.h/.cpp             # Controle da trava
-│   └── sensor_handler.h/.cpp           # Leitura do sensor
-├── web-dashboard/
-│   ├── index.html
-│   ├── css/
-│   ├── js/
-│   └── firebase-config.js
-├── docs/
-│   ├── arquitetura.md
-│   ├── requisitos.md
-│   └── seguranca.md
-├── hardware/
-│   └── esquematico.fzz                 # Fritzing
-├── database/
-│   └── regras-firestore.rules
-├── .gitignore
-├── LICENSE
-└── README.md
+
+| Codigo | Significado                         | Acao da ESP32                         |
+| ------ | ----------------------------------- | ------------------------------------- |
+| `1`    | Acesso liberado                     | Abre a trava e acende o LED verde     |
+| `2`    | Cadastro ou atualizacao realizada   | Acende os dois LEDs e emite 2 bips    |
+| `3`    | Acesso negado                       | Pisca LED vermelho e emite erro       |
+
+### Segredos do Firmware
+
+As credenciais nao devem ser versionadas. O projeto usa `.env` e o script `scripts/generate_secrets_header.py` para gerar o arquivo `secrets.h` usado pelo firmware.
+
+Variaveis esperadas:
+
+```env
+WIFI_SSID=SUA_REDE_WIFI
+WIFI_PASSWORD=SUA_SENHA_WIFI
+API_BASE_URL=https://sua-api.com
+API_KEY=SUA_CHAVE_DE_API
+```
+
+---
+
+## Backend e Frontend
+
+Nao sera utilizado Firebase. O backend e o frontend serao desenvolvidos com Django MVT:
+
+- **Model**: usuarios, cartoes RFID, vagas/dispositivos e logs de acesso.
+- **View**: regras de negocio, validacao de UID, painel administrativo e endpoint da ESP32.
+- **Template**: telas HTML renderizadas pelo Django para administracao e consulta.
+
+### Responsabilidades do Django
+
+| Area               | Responsabilidade                              |
+| ------------------ | --------------------------------------------- |
+| API RFID           | Receber UID da ESP32 e retornar `codigo`      |
+| Administracao      | Cadastro de usuarios e cartoes RFID           |
+| Controle de acesso | Validar cartoes ativos e regras do sistema    |
+| Logs               | Registrar acessos liberados, negados e erros  |
+| Dashboard          | Exibir historico e status do bicicletario     |
+| Autenticacao       | Controlar acesso ao painel administrativo     |
+
+### Endpoint da ESP32
+
+```http
+POST /api/rfid/scan
+Content-Type: application/json
+X-API-Key: SUA_CHAVE_DE_API
+```
+
+Corpo enviado pela ESP32:
+
+```json
+{
+  "uid": "01 02 03 04"
+}
+```
+
+Resposta esperada:
+
+```json
+{
+  "codigo": 1
+}
 ```
 
 ---
 
 ## Banco de Dados
 
-### Estrutura do Firebase (Cloud Firestore)
+A modelagem sera feita no banco utilizado pela aplicacao Django. Em producao na AWS, recomenda-se usar um banco relacional gerenciado ou containerizado conforme a decisao de infraestrutura do projeto.
 
-#### Coleção: `usuarios`
+### Tabelas / Models Sugeridos
+
+#### `Usuario`
 
 ```json
 {
-  "id": "usuario_001",
+  "id": 1,
   "nome": "Felipe Reis",
   "email": "felipe@email.com",
   "matricula": "20240001",
   "ativo": true,
-  "criadoEm": "2026-04-26T10:00:00"
+  "criado_em": "2026-04-26T10:00:00"
 }
 ```
 
-#### Coleção: `cartoesRFID`
+#### `CartaoRFID`
 
 ```json
 {
+  "id": 1,
   "uid": "01 02 03 04",
-  "usuarioId": "usuario_001",
+  "usuario_id": 1,
   "apelido": "Cartao Azul",
   "ativo": true,
-  "criadoEm": "2026-04-26T10:00:00"
+  "criado_em": "2026-04-26T10:00:00"
 }
 ```
 
-#### Coleção: `vagas`
+#### `Vaga`
 
 ```json
 {
-  "id": "vaga_001",
+  "id": 1,
+  "codigo": "vaga_001",
   "status": "LIVRE",
-  "ocupada": false,
-  "uidCartaoEntrada": null,
-  "ultimaAtualizacao": "2026-04-26T10:00:00"
+  "uid_cartao_atual": null,
+  "ultima_atualizacao": "2026-04-26T10:00:00"
 }
 ```
 
-#### Coleção: `logsAcesso`
+#### `LogAcesso`
 
 ```json
 {
-  "id": "log_001",
-  "uidCartao": "01 02 03 04",
-  "usuarioId": "usuario_001",
-  "vagaId": "vaga_001",
-  "tipoEvento": "ENTRADA_AUTORIZADA",
-  "dataHora": "2026-04-26T10:15:00",
-  "resultado": "SUCESSO"
+  "id": 1,
+  "uid_cartao": "01 02 03 04",
+  "usuario_id": 1,
+  "vaga_id": 1,
+  "tipo_evento": "ACESSO_LIBERADO",
+  "resultado": "SUCESSO",
+  "criado_em": "2026-04-26T10:15:00"
 }
 ```
 
-### Tipos de Evento Registrados
+### Eventos Registrados
 
-| Evento                          | Descrição                                   |
-| ------------------------------- | ------------------------------------------- |
-| `ENTRADA_AUTORIZADA`            | Cartão válido, garra aberta, bike detectada |
-| `SAIDA_AUTORIZADA`              | Cartão corresponde à entrada, garra aberta  |
-| `ACESSO_NEGADO`                 | Cartão não cadastrado                       |
-| `SAIDA_NEGADA_CARTAO_DIFERENTE` | Cartão de saída diferente do de entrada     |
-| `TENTATIVA_SUSPICIONA`          | Múltiplas leituras em curto intervalo       |
+| Evento                 | Descricao                              |
+| ---------------------- | -------------------------------------- |
+| `ACESSO_LIBERADO`      | Cartao valido e trava aberta           |
+| `CADASTRO_REALIZADO`   | Novo cartao cadastrado/atualizado      |
+| `ACESSO_NEGADO`        | Cartao nao autorizado                  |
+| `API_INDISPONIVEL`     | Falha ao consultar o backend           |
+| `TENTATIVA_SUSPEITA`   | Multiplas negacoes consecutivas        |
 
 ---
 
@@ -335,336 +341,245 @@ bicicletario-inteligente/
 
 ### Requisitos Funcionais
 
-| Código | Requisito                                               |
-| ------ | ------------------------------------------------------- |
-| RF01   | Leitura de cartões RFID via MFRC522                     |
-| RF02   | Validação do UID no Firebase                            |
-| RF03   | Liberação da garra apenas para cartões autorizados      |
-| RF04   | Bloqueio de cartões não cadastrados                     |
-| RF05   | Detecção de presença da bicicleta via sensor            |
-| RF06   | Fechamento automático da garra após detecção            |
-| RF07   | Salvamento do UID usado na entrada                      |
-| RF08   | Liberação da saída apenas com o mesmo cartão da entrada |
-| RF09   | Negação de saída com cartão diferente                   |
-| RF10   | Exibição de mensagens no display LCD                    |
-| RF11   | LED verde para acesso liberado                          |
-| RF12   | LED vermelho para acesso negado/vaga ocupada            |
-| RF13   | Sinal sonoro para sucesso e erro                        |
-| RF14   | Registro de logs de entrada, saída e acesso negado      |
-| RF15   | Cadastro de novos cartões via painel administrativo     |
-| RF16   | Ativação/desativação de cartões cadastrados             |
-| RF17   | Status da vaga em tempo real no painel                  |
-| RF18   | Armazenamento de histórico de uso                       |
-
-### Requisitos Não Funcionais
-
-| Código | Requisito                                           |
+| Codigo | Requisito                                           |
 | ------ | --------------------------------------------------- |
-| RNF01  | Resposta à leitura do cartão em até 2 segundos      |
-| RNF02  | Atualização do status no Firebase em até 5 segundos |
-| RNF03  | Comunicação ESP32 ↔ Firebase via HTTPS              |
-| RNF04  | Funcionamento local básico sem internet             |
-| RNF05  | Autenticação no painel administrativo               |
-| RNF06  | Apenas administradores cadastram/removam cartões    |
-| RNF07  | Logs com apenas informações necessárias             |
-| RNF08  | Arquitetura modular para expansão de vagas          |
-| RNF09  | Manutenção simples dos componentes físicos          |
-| RNF10  | Indicação visual e sonora clara                     |
-| RNF11  | Trava fechada em caso de erro/falha                 |
-| RNF12  | Proteção de credenciais do Firebase                 |
-| RNF13  | Regras de segurança no banco de dados               |
-| RNF14  | Documentação para manutenção acadêmica              |
+| RF01   | Ler cartoes RFID via MFRC522                        |
+| RF02   | Enviar UID para API Django                          |
+| RF03   | Liberar a trava apenas para cartoes autorizados     |
+| RF04   | Bloquear cartoes nao cadastrados ou inativos        |
+| RF05   | Emitir sinal visual por LED verde e vermelho        |
+| RF06   | Emitir sinal sonoro por buzzer                      |
+| RF07   | Fechar a trava automaticamente apos timeout         |
+| RF08   | Permitir cadastro de cartoes pelo painel Django     |
+| RF09   | Registrar logs de acessos e tentativas negadas      |
+| RF10   | Proteger o endpoint da ESP32 com chave de API       |
+| RF11   | Exibir historico e status no painel administrativo  |
+
+### Requisitos Nao Funcionais
+
+| Codigo | Requisito                                             |
+| ------ | ----------------------------------------------------- |
+| RNF01  | Responder a leitura do cartao em tempo adequado       |
+| RNF02  | Usar HTTPS em producao                                |
+| RNF03  | Manter credenciais fora do codigo-fonte               |
+| RNF04  | Manter a trava fechada em caso de erro                |
+| RNF05  | Restringir painel administrativo a usuarios autenticados |
+| RNF06  | Registrar apenas dados necessarios para auditoria     |
+| RNF07  | Permitir deploy em containers                         |
+| RNF08  | Permitir hospedagem em AWS                            |
+| RNF09  | Facilitar manutencao dos componentes fisicos          |
 
 ---
 
-## Instalação e Configuração
+## Instalacao e Configuracao
 
-### Pré-requisitos
+### Pre-requisitos
 
-- [Arduino IDE](https://www.arduino.cc/en/software) ou [PlatformIO](https://platformio.org/)
-- ESP32 Board Package instalado
-- Conta no [Firebase](https://firebase.google.com/)
-- Rede Wi-Fi disponível
+- Arduino IDE ou PlatformIO.
+- ESP32 Board Package instalado.
+- Bibliotecas Arduino usadas pelo firmware.
+- Python para gerar `secrets.h`.
+- Aplicacao Django configurada.
+- Ambiente AWS para producao.
+- Portainer para gerenciamento dos containers.
+- Rede Wi-Fi disponivel para a ESP32.
 
-### Passo a Passo
+### Configuracao do Firmware
 
-#### 1. Clone o Repositório
+1. Configure o arquivo `.env` com Wi-Fi, URL da API e chave da API.
+2. Execute `scripts/generate_secrets_header.py` para gerar `secrets.h`.
+3. Compile o firmware.
+4. Faca upload para a ESP32.
+5. Abra o monitor serial para acompanhar conexao Wi-Fi, UID lido e respostas da API.
 
-```bash
-git clone https://github.com/seu-usuario/bicicletario-inteligente.git
-cd bicicletario-inteligente
-```
+### Configuracao do Django
 
-#### 2. Configure o Firebase
+1. Configure as variaveis de ambiente da aplicacao.
+2. Aplique as migrations do banco de dados.
+3. Crie um superusuario administrativo.
+4. Cadastre usuarios e cartoes RFID.
+5. Disponibilize o endpoint `/api/rfid/scan`.
+6. Configure a validacao do cabecalho `X-API-Key`.
 
-1. Crie um projeto no [Firebase Console](https://console.firebase.google.com/)
-2. Ative o **Cloud Firestore** e o **Realtime Database**
-3. Configure o **Firebase Authentication** (Email/Senha)
-4. Obtenha as credenciais da API Web
-5. Configure as **Regras de Segurança** do Firestore:
+### Deploy com Portainer e AWS
 
-```
-rules_version = '2';
-service cloud.firestore {
-  match /databases/{database}/documents {
-    // Apenas administradores podem gerenciar cartões
-    match /cartoesRFID/{document} {
-      allow read: if request.auth != null;
-      allow write: if request.auth.token.admin == true;
-    }
-
-    // ESP32 pode enviar logs
-    match /logsAcesso/{document} {
-      allow create: if request.auth != null;
-      allow read: if request.auth != null;
-      allow update, delete: if false;
-    }
-
-    // Vagas - ESP32 pode atualizar status
-    match /vagas/{document} {
-      allow read: if request.auth != null;
-      allow write: if request.auth != null;
-    }
-  }
-}
-```
-
-#### 3. Configure o Firmware
-
-Edite o arquivo `firmware/config.h`:
-
-```cpp
-// Wi-Fi
-const char* WIFI_SSID = "SUA_REDE_WIFI";
-const char* WIFI_PASSWORD = "SUA_SENHA_WIFI";
-
-// Firebase
-const char* FIREBASE_HOST = "seu-projeto.firebaseio.com";
-const char* FIREBASE_API_KEY = "SUA_API_KEY";
-
-// Intervalo mínimo entre leituras (ms)
-const unsigned long DEBOUNCE_DELAY = 3000;
-```
-
-#### 4. Instale as Bibliotecas
-
-No Arduino IDE, instale via **Gerenciador de Bibliotecas**:
-
-- `MFRC522` by GithubCommunity
-- `ArduinoJson` by Benoit Blanchon
-- `LiquidCrystal I2C` by Frank de Brabander
-
-#### 5. Compile e Faça Upload
-
-1. Selecione a placa: **ESP32 Dev Module**
-2. Selecione a porta COM correta
-3. Clique em **Upload**
-
-#### 6. Deploy do Painel Web
-
-```bash
-cd web-dashboard
-firebase login
-firebase init hosting
-firebase deploy
-```
+1. Provisionar a infraestrutura na AWS.
+2. Configurar Docker no servidor.
+3. Instalar e acessar o Portainer.
+4. Criar a stack da aplicacao Django, banco de dados e servicos auxiliares.
+5. Configurar variaveis de ambiente, volumes e rede.
+6. Publicar a aplicacao com HTTPS.
+7. Atualizar `API_BASE_URL` da ESP32 com a URL de producao.
 
 ---
 
-## Fluxo de Operação
+## Fluxo de Operacao
 
-### Entrada da Bicicleta
+### Acesso Liberado
 
-```
-Usuário aproxima cartão RFID
+```text
+Usuario aproxima cartao RFID
         |
         v
-ESP32 lê UID do cartão
+ESP32 le UID
         |
         v
-Consulta Firebase: UID cadastrado e ativo?
+POST /api/rfid/scan
         |
-   +----+----+
-   |         |
-  SIM       NÃO
-   |         |
-   v         v
-Garra abre  LED vermelho + Buzzer erro
-LED verde   LCD: "ACESSO NEGADO"
-LCD: "COLOQUE A BIKE"
-   |         |
-   v         v
-Sensor detecta bike    Firebase: log ACESSO_NEGADO
-   |
-   v
-Garra fecha automaticamente
-   |
-   v
-Salva UID da entrada
-   |
-   v
-Firebase: log ENTRADA_AUTORIZADA
-Status vaga: OCUPADA
+        v
+Django retorna codigo 1
+        |
+        v
+Servo abre a trava
+LED verde acende
+Buzzer emite 1 bip
+        |
+        v
+Trava fecha apos timeout ou releitura da mesma tag
 ```
 
-### Saída da Bicicleta
+### Cadastro ou Atualizacao
 
+```text
+Usuario aproxima cartao RFID
+        |
+        v
+ESP32 envia UID para a API
+        |
+        v
+Django retorna codigo 2
+        |
+        v
+LED verde e vermelho acendem
+Buzzer emite 2 bips
+Trava permanece fechada
 ```
-Usuário aproxima cartão RFID
+
+### Acesso Negado
+
+```text
+Usuario aproxima cartao RFID
         |
         v
-ESP32 lê UID
+ESP32 envia UID para a API
         |
         v
-UID == UID da entrada?
+Django retorna codigo 3
         |
-   +----+----+
-   |         |
-  SIM       NÃO
-   |         |
-   v         v
-Garra abre  LED vermelho + Buzzer erro
-LCD: "RETIRE A BIKE"   LCD: "CARTAO ERRADO"
-   |         |
-   v         v
-Sensor detecta retirada   Firebase: log SAIDA_NEGADA
-   |
-   v
-Garra fecha
-   |
-   v
-Firebase: log SAIDA_AUTORIZADA
-Status vaga: LIVRE
+        v
+LED vermelho pisca
+Buzzer emite 3 bips
+Trava permanece fechada
 ```
 
 ---
 
-## Segurança
+## Seguranca
 
-### Princípios Adotados
+### Principios Adotados
 
-O sistema foi projetado seguindo os princípios de **Security by Design**:
+#### 1. Validacao por UID Cadastrado
 
-#### 1. Validação por UID Cadastrado
+Apenas cartoes previamente cadastrados e ativos no Django devem receber autorizacao de acesso.
 
-Apenas cartões previamente cadastrados no Firebase são aceitos. Cartões desconhecidos são rejeitados imediatamente.
+#### 2. Falha Segura
 
-#### 2. Vinculação Entrada-Saída
+Em caso de erro, falha de internet, resposta invalida da API ou cartao nao autorizado, a trava permanece fechada.
 
-O UID do cartão usado na entrada é armazenado localmente. Para retirar a bicicleta, o mesmo UID deve ser apresentado, impedindo que um usuário retire a bike de outra pessoa.
+#### 3. Comunicacao Protegida
 
-#### 3. Falha Segura (Fail-Safe)
+Em producao, a comunicacao entre ESP32 e backend deve usar HTTPS/TLS.
 
-```
-Falhou?
-→ Não abre.
-```
+#### 4. Chave de API da ESP32
 
-Em caso de erro, falha de internet, cartão inválido ou tentativa suspeita, a garra permanece **sempre fechada**.
+A ESP32 envia o cabecalho `X-API-Key` para autenticar chamadas ao endpoint RFID. Essa chave deve ser armazenada como segredo e nunca versionada.
 
-#### 4. Comunicação Criptografada
+#### 5. Painel Administrativo Protegido
 
-Toda comunicação entre ESP32 e Firebase utiliza **HTTPS/TLS**, garantindo confidencialidade dos dados em trânsito.
+O painel Django deve exigir login e permissao adequada para cadastro, edicao e remocao de cartoes.
 
-#### 5. Regras de Segurança no Firebase
+#### 6. Protecao Fisica
 
-- Usuários comuns não podem cadastrar cartões
-- ESP32 possui permissões restritas (apenas envio de eventos)
-- Administradores possuem controle total
-- Logs são imutáveis (não podem ser apagados)
-
-#### 6. Proteção contra Repetição
-
-O ESP32 implementa um **intervalo mínimo de debounce** (3 segundos) entre leituras RFID, evitando múltiplos registros acidentais ou ataques de repetição.
-
-#### 7. Proteção Física
-
-- Caixa fechada para o ESP32
-- Leitor RFID fixado externamente
-- Fios protegidos em canaletas
-- Trava/garra instalada de forma resistente
-- Fonte de alimentação protegida
+- Caixa fechada para a ESP32.
+- Leitor RFID fixado externamente.
+- Fios protegidos.
+- Trava instalada de forma resistente.
+- Fonte de alimentacao adequada ao consumo do servo.
 
 ---
 
-## Governança e LGPD
+## Governanca e LGPD
 
-Este projeto respeita os princípios da **Lei Geral de Proteção de Dados Pessoais (Lei nº 13.709/2018)**.
+Este projeto deve respeitar os principios da Lei Geral de Protecao de Dados Pessoais (Lei no 13.709/2018).
 
 ### Dados Coletados
 
 | Dado                     | Finalidade                         |
 | ------------------------ | ---------------------------------- |
-| UID do cartão RFID       | Identificação e controle de acesso |
-| Identificação do usuário | Vinculação do cartão ao titular    |
-| Data/hora da entrada     | Registro de uso                    |
-| Data/hora da saída       | Registro de uso                    |
-| Vaga utilizada           | Gestão de ocupação                 |
-| Eventos de acesso negado | Segurança e auditoria              |
+| UID do cartao RFID       | Identificacao e controle de acesso |
+| Identificacao do usuario | Vinculacao do cartao ao titular    |
+| Data/hora do evento      | Registro de uso e auditoria        |
+| Resultado do acesso      | Seguranca e rastreabilidade        |
 
-### Dados NÃO Coletados
+### Dados Nao Coletados
 
-Para minimizar riscos de privacidade, o sistema **não coleta**:
+- Localizacao detalhada do usuario.
+- Dados biometricos.
+- Imagens ou videos.
+- Documentos pessoais desnecessarios.
+- Dados sensiveis fora do contexto do bicicletario.
 
-- Localização detalhada do usuário
-- Dados biométricos
-- Imagens ou vídeos
-- Documentos pessoais
-- Dados sensíveis (saúde, religião, etc.)
-- Histórico fora do contexto do bicicletário
+### Boas Praticas
 
-### Boas Práticas de Privacidade
-
-- Informar aos usuários sobre o registro de acessos
-- Coletar apenas dados estritamente necessários
-- Restringir acesso aos logs apenas a administradores
-- Evitar exposição de UIDs em telas públicas
-- Definir tempo de retenção dos logs
-- Não usar dados para finalidades diferentes da gestão do bicicletário
-- Permitir correção ou remoção de dados quando aplicável
+- Coletar apenas dados necessarios.
+- Restringir acesso aos logs.
+- Evitar exposicao publica de UIDs.
+- Definir tempo de retencao dos registros.
+- Permitir correcao ou remocao de dados quando aplicavel.
 
 ---
 
 ## Escalabilidade
 
-Embora o MVP tenha apenas uma vaga, a arquitetura foi projetada para expansão:
-
-| Evolução                  | Descrição                                                         |
-| ------------------------- | ----------------------------------------------------------------- |
-| **Múltiplas vagas**       | Cada vaga com identificador próprio (`vaga_001`, `vaga_002`, ...) |
-| **Múltiplos ESP32**       | Cada módulo controla uma ou mais vagas                            |
-| **Aplicativo mobile**     | Consulta de disponibilidade em tempo real                         |
-| **Painel administrativo** | Cadastro de usuários e cartões                                    |
-| **Alertas**               | Notificações de tentativas de acesso negado                       |
-| **Relatórios**            | Estatísticas de uso por dia, horário e usuário                    |
-| **Reserva de vaga**       | Reserva antecipada via aplicativo                                 |
-| **Integração com campus** | Vinculação do RFID ao cadastro acadêmico                          |
+| Evolucao                  | Descricao                                      |
+| ------------------------- | ---------------------------------------------- |
+| Multiplas vagas           | Cada vaga com identificador proprio            |
+| Multiplas ESP32           | Cada modulo controla uma ou mais travas        |
+| Dashboard administrativo  | Consulta de historico, usuarios e cartoes      |
+| Alertas                   | Notificacoes para tentativas negadas           |
+| Relatorios                | Estatisticas de uso por periodo                |
+| Deploy em containers      | Atualizacao e manutencao via Portainer         |
+| Infraestrutura AWS        | Hospedagem escalavel para aplicacao e banco    |
 
 ---
 
 ## Tecnologias e Ferramentas
 
-| Tecnologia        | Uso                                    |
-| ----------------- | -------------------------------------- |
-| C/C++             | Firmware do ESP32                      |
-| Arduino Framework | Plataforma de desenvolvimento          |
-| ESP32             | Microcontrolador com Wi-Fi             |
-| Firebase          | Backend, banco de dados e autenticação |
-| JavaScript        | Painel web                             |
-| HTML5/CSS3        | Interface do painel                    |
+| Tecnologia / Ferramenta | Uso                                  |
+| ----------------------- | ------------------------------------ |
+| C/C++                   | Firmware da ESP32                    |
+| Arduino Framework       | Desenvolvimento do firmware          |
+| ESP32                   | Microcontrolador com Wi-Fi           |
+| MFRC522                 | Leitor RFID                          |
+| Django MVT              | Backend, frontend e painel web       |
+| Banco relacional        | Persistencia dos dados do sistema    |
+| Docker                  | Containerizacao da aplicacao         |
+| Portainer               | Gerenciamento dos containers         |
+| AWS                     | Hospedagem da infraestrutura         |
 
 ---
 
-## Licença
+## Licenca
 
-Este projeto está licenciado sob a licença **MIT**.
+Este projeto esta licenciado sob a licenca MIT.
 
-```
-MIT License
+---
 
-Copyright (c) 2026 [Seu Nome]
+## Contato
 
-Permission is hereby granted, free of charge, to any person obtaining a copy
+- **Autores**: Claudio Barros, Daniela Lopes, Felipe Reis, Joao Brayner, Jose Tacyto, Thiago Mariano Lima da Silva.
+- **Instituicao**: Faculdade Senac.
+ng a copy
 of this software and associated documentation files (the "Software"), to deal
 in the Software without restriction, including without limitation the rights
 to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
